@@ -1,0 +1,15 @@
+[package]
+name = "gis-render"
+description = "Pure-Rust headless static map renderer (anti-aliased PNG via tiny-skia and crisp SVG)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gis-ops = { path = "../gis-ops" }
+gis-proj = { path = "../gis-proj" }
+png.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tiny-skia.workspace = true
