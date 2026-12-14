@@ -3,7 +3,7 @@
 
 pub mod kml;
 
-pub use kml::{KmlStats, XmlElement, inventory, parse_tree};
+pub use kml::{KmlStats, XmlElement, inventory, parse_tree, to_geojson};
 
 use thiserror::Error;
 

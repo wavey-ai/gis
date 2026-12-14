@@ -1,11 +1,15 @@
 //! Pure-Rust GeoJSON & WKT geometry and WGS84 geodesic operations engine.
 
 pub mod geo_ops;
+pub mod overlay;
+pub mod spatial_index;
 
 pub use geo_ops::{
     AreaResult, BBox, Coord, GeoOp, GeoOpResult, Geometry, LengthResult, PolygonData,
     geodesic_distance_m, run_geo_op,
 };
+pub use overlay::{BooleanOp, boolean_op, is_valid, make_valid};
+pub use spatial_index::SpatialIndex;
 
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -34,7 +38,8 @@ pub fn tool_spec() -> Value {
                         "area", "length", "perimeter", "distance", "centroid",
                         "bounding_box", "contains", "intersects", "overlaps",
                         "convex_hull", "buffer", "simplify", "union_bbox",
-                        "intersection_area"
+                        "intersection_area", "union", "intersection",
+                        "difference", "symmetric_difference", "make_valid", "is_valid"
                     ]
                 },
                 "geometry": { "description": "GeoJSON object or WKT string" },

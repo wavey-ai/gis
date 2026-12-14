@@ -164,6 +164,28 @@ pub enum GeoOp {
         a: Geometry,
         b: Geometry,
     },
+    Union {
+        a: Geometry,
+        b: Geometry,
+    },
+    Intersection {
+        a: Geometry,
+        b: Geometry,
+    },
+    Difference {
+        a: Geometry,
+        b: Geometry,
+    },
+    SymmetricDifference {
+        a: Geometry,
+        b: Geometry,
+    },
+    MakeValid {
+        geometry: Geometry,
+    },
+    IsValid {
+        geometry: Geometry,
+    },
 }
 
 fn default_buffer_segments() -> usize {
@@ -280,6 +302,49 @@ pub fn run_geo_op(op: &GeoOp) -> Result<GeoOpResult, GeoError> {
             })
         }
         GeoOp::IntersectionArea { a, b } => Ok(GeoOpResult::Area(a.intersection_area(b))),
+        GeoOp::Union { a, b } => {
+            let g = a.union(b);
+            Ok(GeoOpResult::Geometry {
+                geojson: g.to_geojson(),
+                wkt: g.to_wkt(),
+                geometry: g,
+            })
+        }
+        GeoOp::Intersection { a, b } => {
+            let g = a.intersection(b);
+            Ok(GeoOpResult::Geometry {
+                geojson: g.to_geojson(),
+                wkt: g.to_wkt(),
+                geometry: g,
+            })
+        }
+        GeoOp::Difference { a, b } => {
+            let g = a.difference(b);
+            Ok(GeoOpResult::Geometry {
+                geojson: g.to_geojson(),
+                wkt: g.to_wkt(),
+                geometry: g,
+            })
+        }
+        GeoOp::SymmetricDifference { a, b } => {
+            let g = a.symmetric_difference(b);
+            Ok(GeoOpResult::Geometry {
+                geojson: g.to_geojson(),
+                wkt: g.to_wkt(),
+                geometry: g,
+            })
+        }
+        GeoOp::MakeValid { geometry } => {
+            let g = geometry.make_valid();
+            Ok(GeoOpResult::Geometry {
+                geojson: g.to_geojson(),
+                wkt: g.to_wkt(),
+                geometry: g,
+            })
+        }
+        GeoOp::IsValid { geometry } => Ok(GeoOpResult::Bool {
+            value: geometry.is_valid(),
+        }),
     }
 }
 
@@ -1370,35 +1435,39 @@ impl Geometry {
         }
     }
 
-    /// Exact polygon-polygon intersection area using ear-clipping triangulation + triangle clipping.
-    pub fn intersection_area(&self, other: &Self) -> AreaResult {
-        let polys_a = self.as_polygons();
-        let polys_b = other.as_polygons();
-        if polys_a.is_empty() || polys_b.is_empty() {
-            return make_area_result(0.0, 0.0);
-        }
-        let mut planar_total = 0.0;
-        let mut sqm_total = 0.0;
-        for pa in &polys_a {
-            for pb in &polys_b {
-                let (p, s) = clip_polygon_pair_area(pa, pb);
-                planar_total += p;
-                sqm_total += s;
-            }
-        }
-        make_area_result(planar_total, sqm_total)
+    /// Exact 64-bit snap-rounded polygon boolean union (`A ∪ B`).
+    pub fn union(&self, other: &Self) -> Self {
+        crate::overlay::boolean_op(self, other, crate::overlay::BooleanOp::Union)
     }
 
-    fn as_polygons(&self) -> Vec<PolygonData> {
-        match self {
-            Self::Polygon { exterior, holes } => vec![PolygonData {
-                exterior: exterior.clone(),
-                holes: holes.clone(),
-            }],
-            Self::MultiPolygon(polys) => polys.clone(),
-            Self::GeometryCollection(geoms) => geoms.iter().flat_map(Self::as_polygons).collect(),
-            _ => Vec::new(),
-        }
+    /// Exact 64-bit snap-rounded polygon boolean intersection (`A ∩ B`).
+    pub fn intersection(&self, other: &Self) -> Self {
+        crate::overlay::boolean_op(self, other, crate::overlay::BooleanOp::Intersection)
+    }
+
+    /// Exact 64-bit snap-rounded polygon boolean difference (`A \ B`).
+    pub fn difference(&self, other: &Self) -> Self {
+        crate::overlay::boolean_op(self, other, crate::overlay::BooleanOp::Difference)
+    }
+
+    /// Exact 64-bit snap-rounded polygon symmetric difference (`A △ B`).
+    pub fn symmetric_difference(&self, other: &Self) -> Self {
+        crate::overlay::boolean_op(self, other, crate::overlay::BooleanOp::SymmetricDifference)
+    }
+
+    /// Repair self-intersections, bowties, unclosed rings, and winding order.
+    pub fn make_valid(&self) -> Self {
+        crate::overlay::make_valid(self)
+    }
+
+    /// Check whether this geometry is topologically valid.
+    pub fn is_valid(&self) -> bool {
+        crate::overlay::is_valid(self)
+    }
+
+    /// Exact polygon-polygon intersection area using snap-rounded 2D boolean overlay.
+    pub fn intersection_area(&self, other: &Self) -> AreaResult {
+        self.intersection(other).area()
     }
 
     fn boundary_segments(&self) -> Vec<(Coord, Coord)> {
@@ -1783,148 +1852,4 @@ fn simplify_ring(ring: &[Coord], tol: f64) -> Vec<Coord> {
     } else {
         close_ring(simp)
     }
-}
-
-// ---------------------------------------------------------------------------
-// Exact polygon-polygon clipping area via ear-clipping + Sutherland-Hodgman
-// ---------------------------------------------------------------------------
-
-fn clip_polygon_pair_area(a: &PolygonData, b: &PolygonData) -> (f64, f64) {
-    let ext_a = triangulate_ring(&a.exterior);
-    let ext_b = triangulate_ring(&b.exterior);
-    let (mut p_area, mut s_area) = clip_triangle_sets(&ext_a, &ext_b);
-
-    // Subtract intersections with holes of A and B (inclusion-exclusion)
-    for ha in &a.holes {
-        let tha = triangulate_ring(ha);
-        let (p, s) = clip_triangle_sets(&tha, &ext_b);
-        p_area -= p;
-        s_area -= s;
-    }
-    for hb in &b.holes {
-        let thb = triangulate_ring(hb);
-        let (p, s) = clip_triangle_sets(&ext_a, &thb);
-        p_area -= p;
-        s_area -= s;
-    }
-    for ha in &a.holes {
-        let tha = triangulate_ring(ha);
-        for hb in &b.holes {
-            let thb = triangulate_ring(hb);
-            let (p, s) = clip_triangle_sets(&tha, &thb);
-            p_area += p;
-            s_area += s;
-        }
-    }
-    (p_area.max(0.0), s_area.max(0.0))
-}
-
-fn clip_triangle_sets(tris_a: &[[Coord; 3]], tris_b: &[[Coord; 3]]) -> (f64, f64) {
-    let mut planar = 0.0;
-    let mut sqm = 0.0;
-    for ta in tris_a {
-        for tb in tris_b {
-            let clipped = sutherland_hodgman_convex(ta, tb);
-            if clipped.len() >= 3 {
-                planar += ring_planar_signed_area(&clipped).abs();
-                sqm += ring_geodesic_area_sqm(&clipped);
-            }
-        }
-    }
-    (planar, sqm)
-}
-
-/// Ear-clipping triangulation of any simple polygon ring into CCW triangles.
-fn triangulate_ring(ring: &[Coord]) -> Vec<[Coord; 3]> {
-    let mut verts: Vec<Coord> = open_ring(ring).to_vec();
-    if verts.len() < 3 {
-        return Vec::new();
-    }
-    if ring_planar_signed_area(&verts) < 0.0 {
-        verts.reverse();
-    }
-    let mut tris = Vec::with_capacity(verts.len().saturating_sub(2));
-    let mut guard = verts.len() * verts.len() + 10;
-    while verts.len() > 3 && guard > 0 {
-        guard -= 1;
-        let n = verts.len();
-        let mut clipped_ear = false;
-        for i in 0..n {
-            let prev = verts[(i + n - 1) % n];
-            let curr = verts[i];
-            let next = verts[(i + 1) % n];
-            if cross(prev, curr, next) <= 1e-14 {
-                continue;
-            }
-            let any_inside = (0..n).any(|j| {
-                j != i
-                    && j != (i + n - 1) % n
-                    && j != (i + 1) % n
-                    && point_in_triangle(verts[j], prev, curr, next)
-            });
-            if !any_inside {
-                tris.push([prev, curr, next]);
-                verts.remove(i);
-                clipped_ear = true;
-                break;
-            }
-        }
-        if !clipped_ear {
-            break;
-        }
-    }
-    if verts.len() == 3 {
-        tris.push([verts[0], verts[1], verts[2]]);
-    }
-    tris
-}
-
-fn point_in_triangle(p: Coord, a: Coord, b: Coord, c: Coord) -> bool {
-    let c1 = cross(a, b, p);
-    let c2 = cross(b, c, p);
-    let c3 = cross(c, a, p);
-    c1 >= -1e-14 && c2 >= -1e-14 && c3 >= -1e-14
-}
-
-/// Clip a subject polygon against a CCW convex clip polygon (Sutherland-Hodgman).
-fn sutherland_hodgman_convex(subject: &[Coord], clip_ccw: &[Coord]) -> Vec<Coord> {
-    let mut output = subject.to_vec();
-    let m = clip_ccw.len();
-    for i in 0..m {
-        let cp1 = clip_ccw[i];
-        let cp2 = clip_ccw[(i + 1) % m];
-        let input = output;
-        output = Vec::new();
-        if input.is_empty() {
-            break;
-        }
-        let mut s = *input.last().unwrap();
-        for &e in &input {
-            let e_in = cross(cp1, cp2, e) >= -1e-14;
-            let s_in = cross(cp1, cp2, s) >= -1e-14;
-            if e_in {
-                if !s_in && let Some(inter) = line_intersect(s, e, cp1, cp2) {
-                    output.push(inter);
-                }
-                output.push(e);
-            } else if s_in && let Some(inter) = line_intersect(s, e, cp1, cp2) {
-                output.push(inter);
-            }
-            s = e;
-        }
-    }
-    output
-}
-
-fn line_intersect(a1: Coord, a2: Coord, b1: Coord, b2: Coord) -> Option<Coord> {
-    let dax = a2[0] - a1[0];
-    let day = a2[1] - a1[1];
-    let dbx = b2[0] - b1[0];
-    let dby = b2[1] - b1[1];
-    let denom = dax * dby - day * dbx;
-    if denom.abs() < 1e-18 {
-        return None;
-    }
-    let t = ((b1[0] - a1[0]) * dby - (b1[1] - a1[1]) * dbx) / denom;
-    Some([a1[0] + t * dax, a1[1] + t * day])
 }

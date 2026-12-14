@@ -493,6 +493,140 @@ pub fn inventory(data: &[u8]) -> Result<(String, KmlStats)> {
     Ok((out.join("\n"), stats))
 }
 
+/// Parse KML or KMZ bytes directly into an RFC 7946 GeoJSON `FeatureCollection`
+/// containing all Placemarks (`Point`, `LineString`, `Polygon` with outer/inner rings,
+/// and `MultiGeometry`).
+pub fn to_geojson(data: &[u8]) -> Result<serde_json::Value> {
+    let body = kml_bytes(data)?;
+    let root = parse_tree(&xml::decode(&body)).map_err(KmlError::Safety)?;
+    let mut features = Vec::new();
+    for element in root.iter() {
+        if element.local != "Placemark" {
+            continue;
+        }
+        let Some(geometry) = extract_placemark_geometry(element) else {
+            continue;
+        };
+        let mut props = serde_json::Map::new();
+        let name = name_of(element);
+        if !name.is_empty() {
+            props.insert("name".into(), serde_json::Value::String(name));
+        }
+        if let Some(desc) = element
+            .children
+            .iter()
+            .find(|c| c.local == "description")
+            .and_then(|c| c.text.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            props.insert(
+                "description".into(),
+                serde_json::Value::String(desc.to_owned()),
+            );
+        }
+        features.push(serde_json::json!({
+            "type": "Feature",
+            "properties": props,
+            "geometry": geometry,
+        }));
+    }
+    Ok(serde_json::json!({
+        "type": "FeatureCollection",
+        "features": features,
+    }))
+}
+
+fn parse_kml_coords(text: &str) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for token in text.split_whitespace() {
+        let mut parts = token.split(',');
+        let Some(lon) = parts.next().and_then(|s| s.parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(lat) = parts.next().and_then(|s| s.parse::<f64>().ok()) else {
+            continue;
+        };
+        if lon.is_finite() && lat.is_finite() {
+            out.push([lon, lat]);
+        }
+    }
+    out
+}
+
+fn first_coordinates(element: &XmlElement) -> Vec<[f64; 2]> {
+    for node in element.iter() {
+        if node.local == "coordinates"
+            && let Some(text) = node.text.as_deref()
+        {
+            return parse_kml_coords(text);
+        }
+    }
+    Vec::new()
+}
+
+fn extract_geometry(element: &XmlElement) -> Option<serde_json::Value> {
+    match element.local.as_str() {
+        "Point" => {
+            let coords = first_coordinates(element);
+            let pt = *coords.first()?;
+            Some(serde_json::json!({ "type": "Point", "coordinates": pt }))
+        }
+        "LineString" => {
+            let coords = first_coordinates(element);
+            if coords.len() < 2 {
+                return None;
+            }
+            Some(serde_json::json!({ "type": "LineString", "coordinates": coords }))
+        }
+        "Polygon" => {
+            let mut rings = Vec::new();
+            for child in &element.children {
+                if child.local == "outerBoundaryIs" {
+                    let mut ring = first_coordinates(child);
+                    if ring.len() >= 3 {
+                        if ring.first() != ring.last() {
+                            ring.push(ring[0]);
+                        }
+                        rings.push(ring);
+                    }
+                }
+            }
+            if rings.is_empty() {
+                return None;
+            }
+            for child in &element.children {
+                if child.local == "innerBoundaryIs" {
+                    let mut ring = first_coordinates(child);
+                    if ring.len() >= 3 {
+                        if ring.first() != ring.last() {
+                            ring.push(ring[0]);
+                        }
+                        rings.push(ring);
+                    }
+                }
+            }
+            Some(serde_json::json!({ "type": "Polygon", "coordinates": rings }))
+        }
+        "MultiGeometry" => {
+            let geoms: Vec<serde_json::Value> = element
+                .children
+                .iter()
+                .filter_map(extract_geometry)
+                .collect();
+            if geoms.is_empty() {
+                return None;
+            }
+            Some(serde_json::json!({ "type": "GeometryCollection", "geometries": geoms }))
+        }
+        _ => None,
+    }
+}
+
+fn extract_placemark_geometry(placemark: &XmlElement) -> Option<serde_json::Value> {
+    placemark.children.iter().find_map(extract_geometry)
+}
+
 #[cfg(test)]
 mod expat_tests {
     use super::parse_tree;
@@ -591,5 +725,46 @@ mod expat_tests {
         let root =
             parse_tree("<!DOCTYPE a [<!ENTITY e \"v\"><!ENTITY e \"w\">]><a>&e;</a>").unwrap();
         assert_eq!(root.text.as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn to_geojson_extracts_points_and_polygons_with_holes() {
+        let kml = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <kml xmlns="http://www.opengis.net/kml/2.2">
+          <Document>
+            <Placemark>
+              <name>Site Pin</name>
+              <Point><coordinates>-97.7431,30.2672,0</coordinates></Point>
+            </Placemark>
+            <Placemark>
+              <name>Parcel A</name>
+              <description>Downtown tract</description>
+              <Polygon>
+                <outerBoundaryIs><LinearRing><coordinates>
+                  -97.75,30.26,0 -97.74,30.26,0 -97.74,30.27,0 -97.75,30.27,0
+                </coordinates></LinearRing></outerBoundaryIs>
+                <innerBoundaryIs><LinearRing><coordinates>
+                  -97.747,30.263,0 -97.743,30.263,0 -97.743,30.267,0 -97.747,30.267,0
+                </coordinates></LinearRing></innerBoundaryIs>
+              </Polygon>
+            </Placemark>
+          </Document>
+        </kml>"#;
+        let fc = super::to_geojson(kml).expect("to_geojson");
+        assert_eq!(fc["type"], "FeatureCollection");
+        let features = fc["features"].as_array().unwrap();
+        assert_eq!(features.len(), 2);
+        assert_eq!(features[0]["properties"]["name"], "Site Pin");
+        assert_eq!(features[0]["geometry"]["type"], "Point");
+        assert_eq!(features[1]["properties"]["name"], "Parcel A");
+        assert_eq!(features[1]["properties"]["description"], "Downtown tract");
+        assert_eq!(features[1]["geometry"]["type"], "Polygon");
+        assert_eq!(
+            features[1]["geometry"]["coordinates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }
