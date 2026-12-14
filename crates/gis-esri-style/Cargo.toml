@@ -1,0 +1,10 @@
+[package]
+name = "gis-esri-style"
+description = "Pure-Rust ArcGIS FeatureServer drawingInfo renderer to MapLibre GL paint and legend translator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde_json.workspace = true

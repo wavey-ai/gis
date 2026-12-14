@@ -1,0 +1,12 @@
+[package]
+name = "gis-esri-basemaps"
+description = "ArcGIS / Esri basemap catalog, organization URL validation, and overlay allowlisting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+url.workspace = true
