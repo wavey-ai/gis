@@ -10,9 +10,9 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-gis-kml = { path = "../gis-kml" }
-gis-ops = { path = "../gis-ops" }
-gis-proj = { path = "../gis-proj" }
-gis-render = { path = "../gis-render" }
+gis-kml = { path = "../gis-kml", version = "0.1.0" }
+gis-ops = { path = "../gis-ops", version = "0.1.0" }
+gis-proj = { path = "../gis-proj", version = "0.1.0" }
+gis-render = { path = "../gis-render", version = "0.1.0" }
 serde_json.workspace = true
 wasm-bindgen.workspace = true
