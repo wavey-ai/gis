@@ -5,11 +5,15 @@ pub mod mvt;
 pub mod pmtiles;
 
 pub use mvt::{
-    MvtFeature, MvtLayer, MvtTile, MvtValue, decode_mvt, encode_mvt, feature_from_geometry,
+    DEFAULT_EXTENT, MvtFeature, MvtGeomType, MvtLayer, MvtTile, MvtValue, TileEncodeOptions,
+    build_vector_pmtiles, decode_mvt, encode_mvt, feature_from_geometry,
+    feature_from_geometry_with_options, json_props_to_mvt,
 };
 pub use pmtiles::{
-    PMTilesArchive, PMTilesBuilder, PMTilesHeader, TileCompression, TileType, hilbert_to_zxy,
-    zxy_to_hilbert,
+    DirEntry, DirLookup, FileRangeReader, HEADER_LEN, MAX_ROOT_DIR_BYTES, PMTilesArchive,
+    PMTilesBuilder, PMTilesHeader, PMTilesReader, RangeReader, SliceRangeReader, TileCompression,
+    TileType, decode_directory_section, decode_header, decompress_section, hilbert_to_zxy,
+    lookup_entry, zxy_to_hilbert,
 };
 
 use thiserror::Error;
@@ -23,4 +27,6 @@ pub enum TileError {
     PmTiles(String),
     #[error("compression error: {0}")]
     Compression(String),
+    #[error("io error: {0}")]
+    Io(String),
 }

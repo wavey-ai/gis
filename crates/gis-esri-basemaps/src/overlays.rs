@@ -114,3 +114,68 @@ impl OverlayTarget {
 pub fn canonical(raw: &str) -> Option<String> {
     OverlayTarget::parse(raw).map(|target| target.canonical)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_valid_map_image_and_feature_layer_urls() {
+        let map = OverlayTarget::parse(
+            "https://services.arcgis.com/org/arcgis/rest/services/Parcels/MapServer/",
+        )
+        .expect("map server");
+        assert_eq!(map.kind(), Kind::Map);
+        assert_eq!(map.layer(), None);
+        assert_eq!(
+            map.canonical(),
+            "https://services.arcgis.com/org/arcgis/rest/services/Parcels/MapServer"
+        );
+
+        let sub = OverlayTarget::parse(
+            "https://gis.county.gov/arcgis/rest/services/Planning/Zoning/MapServer/7?f=json",
+        )
+        .expect("map sublayer");
+        assert_eq!(sub.kind(), Kind::Map);
+        assert_eq!(sub.layer(), Some(7));
+        assert_eq!(
+            sub.service_url(),
+            "https://gis.county.gov/arcgis/rest/services/Planning/Zoning/MapServer"
+        );
+
+        let img = OverlayTarget::parse(
+            "https://imagery.example.com:443/server/rest/services/Aerial2025/ImageServer",
+        )
+        .expect("image server");
+        assert_eq!(img.kind(), Kind::Image);
+
+        let feat = OverlayTarget::parse(
+            "https://services1.arcgis.com/abc/arcgis/rest/services/Comps/FeatureServer/0",
+        )
+        .expect("feature layer");
+        assert_eq!(feat.kind(), Kind::Feature);
+        assert_eq!(feat.layer(), Some(0));
+    }
+
+    #[test]
+    fn rejects_ssrf_traversal_and_malformed_overlay_urls() {
+        let bad = [
+            "http://services.arcgis.com/org/arcgis/rest/services/Parcels/MapServer",
+            "https://127.0.0.1/arcgis/rest/services/Parcels/MapServer",
+            "https://gis.internal/arcgis/rest/services/Parcels/MapServer",
+            "https://gis.local/arcgis/rest/services/Parcels/MapServer",
+            "https://user@services.arcgis.com/org/arcgis/rest/services/Parcels/MapServer",
+            "https://services.arcgis.com:8443/org/arcgis/rest/services/Parcels/MapServer",
+            "https://services.arcgis.com/org/arcgis/rest/services/../admin/MapServer",
+            "https://services.arcgis.com/org/arcgis/rest/services/Parcels%2f..%2f/MapServer",
+            "https://services.arcgis.com/org/arcgis/rest/services/Comps/FeatureServer", // missing layer index
+            "https://services.arcgis.com/org/arcgis/rest/services/Parcels/GPServer/0",
+        ];
+        for url in bad {
+            assert!(
+                OverlayTarget::parse(url).is_none(),
+                "expected rejection for {url}"
+            );
+        }
+    }
+}

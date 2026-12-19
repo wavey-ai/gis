@@ -14,5 +14,6 @@ gis-kml = { path = "../gis-kml", version = "0.1.0" }
 gis-ops = { path = "../gis-ops", version = "0.1.0" }
 gis-proj = { path = "../gis-proj", version = "0.1.0" }
 gis-render = { path = "../gis-render", version = "0.1.0" }
+gis-tiles = { path = "../gis-tiles", version = "0.1.0" }
 serde_json.workspace = true
 wasm-bindgen.workspace = true

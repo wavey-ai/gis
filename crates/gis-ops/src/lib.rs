@@ -27,7 +27,7 @@ pub enum GeoError {
 pub fn tool_spec() -> Value {
     json!({
         "name": "geo_ops",
-        "description": "Perform pure-Rust geospatial geometry operations (GeoJSON & WKT): geodesic/planar area (sq m, sq ft, acres, hectares), length/perimeter, Vincenty/Haversine distance, centroid, bounding box, contains, intersects, overlaps, convex hull, metric buffer, simplify, union_bbox, and exact polygon intersection_area.",
+        "description": "Perform pure-Rust geospatial geometry operations (GeoJSON & WKT): geodesic/planar area (sq m, sq ft, acres, hectares), length/perimeter, Vincenty/Haversine distance, centroid, bounding box, contains, intersects, overlaps, convex hull, positive/negative metric buffer, simplify, union_bbox, topological validation/repair, and exact polygon boolean ops.",
         "input_schema": {
             "type": "object",
             "required": ["op"],
@@ -43,9 +43,15 @@ pub fn tool_spec() -> Value {
                     ]
                 },
                 "geometry": { "description": "GeoJSON object or WKT string" },
-                "a": { "description": "First GeoJSON object or WKT string" },
-                "b": { "description": "Second GeoJSON object or WKT string" },
-                "distance_meters": { "type": "number" },
+                "a": { "description": "First GeoJSON object or WKT string (distance, intersects, overlaps, boolean ops)" },
+                "b": { "description": "Second GeoJSON object or WKT string (distance, intersects, overlaps, boolean ops)" },
+                "container": { "description": "Container GeoJSON object or WKT string (contains)" },
+                "target": { "description": "Target GeoJSON object or WKT string (contains)" },
+                "geometries": {
+                    "type": "array",
+                    "description": "List of GeoJSON objects or WKT strings (union_bbox)"
+                },
+                "distance_meters": { "type": "number", "description": "Buffer distance in meters (positive expands, negative erodes polygons)" },
                 "segments": { "type": "integer", "default": 32 },
                 "tolerance": { "type": "number" }
             }

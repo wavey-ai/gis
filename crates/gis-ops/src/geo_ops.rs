@@ -6,7 +6,6 @@
 use crate::GeoError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::f64::consts::PI;
 
 const EARTH_RADIUS_M: f64 = 6_371_008.8;
 const WGS84_A: f64 = 6_378_137.0;
@@ -1351,60 +1350,28 @@ impl Geometry {
     }
 
     /// Geodesic local-tangent-plane buffer in meters projected back to WGS84.
+    /// Positive distances expand any geometry (preserving/shrinking polygon holes and producing
+    /// true corridor buffers for lines); negative distances erode polygons; zero returns a valid copy.
     pub fn buffer(&self, distance_meters: f64, segments: usize) -> Result<Self, GeoError> {
-        if distance_meters <= 0.0 {
+        if !distance_meters.is_finite() {
             return Err(GeoError::InvalidInput(
-                "buffer distance_meters must be > 0".into(),
+                "buffer distance_meters must be finite".into(),
             ));
+        }
+        if distance_meters == 0.0 {
+            return Ok(self.make_valid());
         }
         let center = self.centroid()?;
         let proj = LocalTangentPlane::new(center);
-
-        match self {
-            Self::Point(c) => {
-                let p = proj.to_meters(*c);
-                let ring = circle_ring(p, distance_meters, segments)
-                    .into_iter()
-                    .map(|m| proj.to_wgs84(m))
-                    .collect();
-                Ok(Self::Polygon {
-                    exterior: close_ring(ring),
-                    holes: Vec::new(),
-                })
-            }
-            Self::Polygon { exterior, .. } => {
-                let mut ring_m: Vec<Coord> = open_ring(exterior)
-                    .iter()
-                    .map(|&c| proj.to_meters(c))
-                    .collect();
-                if ring_m.len() < 3 {
-                    return Err(GeoError::Geo("polygon ring needs >= 3 points".into()));
-                }
-                // Ensure counter-clockwise orientation so outward normals point right
-                if ring_planar_signed_area(&ring_m) < 0.0 {
-                    ring_m.reverse();
-                }
-                let buffered_m = offset_ccw_ring(&ring_m, distance_meters, (segments / 4).max(3));
-                let ring_ll = buffered_m.into_iter().map(|m| proj.to_wgs84(m)).collect();
-                Ok(Self::Polygon {
-                    exterior: close_ring(ring_ll),
-                    holes: Vec::new(),
-                })
-            }
-            _ => {
-                // Buffer convex hull of vertices around point/line/collection
-                let mut pts = Vec::new();
-                self.collect_coords(&mut pts);
-                let mut cloud = Vec::new();
-                for c in pts {
-                    let p = proj.to_meters(c);
-                    for m in circle_ring(p, distance_meters, segments) {
-                        cloud.push(proj.to_wgs84(m));
-                    }
-                }
-                Self::MultiPoint(cloud).convex_hull()
-            }
-        }
+        let to_m = |c: Coord| proj.to_meters(c);
+        let to_ll = |m: Coord| proj.to_wgs84(m);
+        Ok(crate::overlay::buffer_metric(
+            self,
+            distance_meters,
+            segments,
+            &to_m,
+            &to_ll,
+        ))
     }
 
     /// Ramer-Douglas-Peucker simplification preserving ring closure.
@@ -1750,61 +1717,6 @@ impl LocalTangentPlane {
             self.lat0 + m[1] / self.m_per_deg_lat,
         ]
     }
-}
-
-fn circle_ring(center: Coord, radius: f64, segments: usize) -> Vec<Coord> {
-    (0..segments)
-        .map(|i| {
-            let theta = 2.0 * PI * (i as f64) / (segments as f64);
-            [
-                center[0] + radius * theta.cos(),
-                center[1] + radius * theta.sin(),
-            ]
-        })
-        .collect()
-}
-
-fn offset_ccw_ring(ring: &[Coord], dist: f64, arc_steps: usize) -> Vec<Coord> {
-    let n = ring.len();
-    let mut out = Vec::with_capacity(n * arc_steps);
-    for i in 0..n {
-        let prev = ring[(i + n - 1) % n];
-        let curr = ring[i];
-        let next = ring[(i + 1) % n];
-        let n1 = outward_normal(prev, curr);
-        let n2 = outward_normal(curr, next);
-        let a1 = n1[1].atan2(n1[0]);
-        let mut a2 = n2[1].atan2(n2[0]);
-        // Walk counter-clockwise arc for convex corners
-        while a2 < a1 {
-            a2 += 2.0 * PI;
-        }
-        let sweep = a2 - a1;
-        if sweep <= PI + 1e-6 {
-            let steps = ((sweep / (PI * 0.5) * arc_steps as f64).ceil() as usize).max(1);
-            for s in 0..=steps {
-                let ang = a1 + sweep * (s as f64 / steps as f64);
-                out.push([curr[0] + dist * ang.cos(), curr[1] + dist * ang.sin()]);
-            }
-        } else {
-            // Concave corner: miter intersection
-            let bis = [n1[0] + n2[0], n1[1] + n2[1]];
-            let blen = bis[0].hypot(bis[1]).max(1e-9);
-            out.push([
-                curr[0] + dist * bis[0] / blen,
-                curr[1] + dist * bis[1] / blen,
-            ]);
-        }
-    }
-    out
-}
-
-fn outward_normal(a: Coord, b: Coord) -> Coord {
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let len = dx.hypot(dy).max(1e-12);
-    // For CCW ring, outward normal points to the right of edge (a -> b)
-    [dy / len, -dx / len]
 }
 
 // ---------------------------------------------------------------------------

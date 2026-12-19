@@ -1,6 +1,6 @@
 [package]
 name = "gis-proj"
-description = "Pure-Rust geospatial coordinate reference systems and projections (WGS84, Web Mercator, UTM, Albers Equal Area, Lambert Conformal Conic, XYZ/Quadkey tiles)"
+description = "Pure-Rust geospatial coordinate reference systems and projections (WGS84, Web Mercator, UTM, Albers Equal Area, XYZ/Quadkey tiles)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

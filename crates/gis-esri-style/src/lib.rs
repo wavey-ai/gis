@@ -76,4 +76,30 @@ mod tests {
         assert_eq!(drawn.fields, vec!["ZONE_CODE".to_string()]);
         assert_eq!(drawn.legend.len(), 2);
     }
+
+    #[test]
+    fn class_breaks_renderer_with_normalization_builds_step_expression() {
+        let drawing_info = json!({
+            "renderer": {
+                "type": "classBreaks",
+                "field": "TOTAL_VAL",
+                "normalizationType": "esriNormalizeByField",
+                "normalizationField": "ACRES",
+                "minValue": 0,
+                "defaultSymbol": { "color": [200, 200, 200, 255] },
+                "classBreakInfos": [
+                    { "classMaxValue": 100000, "label": "< $100k/ac", "symbol": { "color": [230, 245, 255, 255] } },
+                    { "classMaxValue": 500000, "label": "$100k-$500k/ac", "symbol": { "color": [100, 180, 255, 255] } },
+                    { "classMaxValue": 2000000, "label": "> $500k/ac", "symbol": { "color": [0, 80, 200, 255] } }
+                ]
+            }
+        });
+        let drawn = maplibre("esriGeometryPolygon", &drawing_info);
+        assert_eq!(drawn.kind, "fill");
+        assert!(drawn.fields.contains(&"TOTAL_VAL".to_string()));
+        assert!(drawn.fields.contains(&"ACRES".to_string()));
+        assert_eq!(drawn.legend.len(), 3);
+        let paint_str = drawn.paint["fill-color"].to_string();
+        assert!(paint_str.contains("step"), "expected step expr: {paint_str}");
+    }
 }

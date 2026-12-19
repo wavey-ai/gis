@@ -243,6 +243,8 @@ fn dedup_line(pts: &[Coord]) -> Vec<Coord> {
 /// - All coordinates are finite.
 /// - Linear rings have at least 4 coordinates, are closed, have non-zero area, and have no
 ///   proper self-intersections.
+/// - Polygon holes lie inside the exterior ring and do not overlap one another.
+/// - MultiPolygon members are each valid and do not overlap in interior area.
 pub fn is_valid(geom: &Geometry) -> bool {
     match geom {
         Geometry::Point(c) => c[0].is_finite() && c[1].is_finite(),
@@ -255,10 +257,30 @@ pub fn is_valid(geom: &Geometry) -> bool {
             .all(|l| l.len() >= 2 && l.iter().all(|c| c[0].is_finite() && c[1].is_finite())),
         Geometry::Polygon { exterior, holes } => polygon_is_valid(exterior, holes),
         Geometry::MultiPolygon(polys) => {
-            !polys.is_empty()
-                && polys
+            if polys.is_empty()
+                || !polys
                     .iter()
                     .all(|p| polygon_is_valid(&p.exterior, &p.holes))
+            {
+                return false;
+            }
+            // Members of a MultiPolygon may touch at points/edges but must not overlap in area.
+            for i in 0..polys.len() {
+                let gi = Geometry::Polygon {
+                    exterior: polys[i].exterior.clone(),
+                    holes: polys[i].holes.clone(),
+                };
+                for p_j in &polys[(i + 1)..] {
+                    let gj = Geometry::Polygon {
+                        exterior: p_j.exterior.clone(),
+                        holes: p_j.holes.clone(),
+                    };
+                    if boolean_op(&gi, &gj, BooleanOp::Intersection).area().planar > 1e-12 {
+                        return false;
+                    }
+                }
+            }
+            true
         }
         Geometry::GeometryCollection(geoms) => geoms.iter().all(is_valid),
     }
@@ -268,12 +290,267 @@ fn polygon_is_valid(exterior: &[Coord], holes: &[Vec<Coord>]) -> bool {
     if !ring_is_valid(exterior) {
         return false;
     }
+    if holes.is_empty() {
+        return true;
+    }
+    let ext_geom = Geometry::Polygon {
+        exterior: exterior.to_vec(),
+        holes: Vec::new(),
+    };
+    let ext_area = ext_geom.area().planar;
+    let mut hole_geoms = Vec::with_capacity(holes.len());
     for hole in holes {
         if !ring_is_valid(hole) {
             return false;
         }
+        let h_geom = Geometry::Polygon {
+            exterior: hole.clone(),
+            holes: Vec::new(),
+        };
+        let h_area = h_geom.area().planar;
+        // Hole must be strictly smaller than exterior and completely contained inside it.
+        if h_area >= ext_area - 1e-12 {
+            return false;
+        }
+        if boolean_op(&h_geom, &ext_geom, BooleanOp::Difference)
+            .area()
+            .planar
+            > 1e-12
+        {
+            return false;
+        }
+        hole_geoms.push(h_geom);
+    }
+    // Holes must not overlap each other in interior area.
+    for i in 0..hole_geoms.len() {
+        for j in (i + 1)..hole_geoms.len() {
+            if boolean_op(&hole_geoms[i], &hole_geoms[j], BooleanOp::Intersection)
+                .area()
+                .planar
+                > 1e-12
+            {
+                return false;
+            }
+        }
     }
     true
+}
+
+/// Exact 64-bit snap-rounded metric buffer using `i_overlay`.
+/// - Positive distance expands Points, MultiPoints, LineStrings, MultiLineStrings, Polygons (preserving/shrinking holes), MultiPolygons, and GeometryCollections.
+/// - Negative distance erodes Polygons / MultiPolygons (and returns empty GeometryCollection for 0D/1D geometries).
+pub(crate) fn buffer_metric(
+    geom: &Geometry,
+    distance_meters: f64,
+    segments: usize,
+    to_m: &dyn Fn(Coord) -> Coord,
+    to_ll: &dyn Fn(Coord) -> Coord,
+) -> Geometry {
+    let segs = segments.clamp(8, 256);
+    let r = distance_meters.abs();
+    let empty: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+
+    match geom {
+        Geometry::Point(c) => {
+            if distance_meters < 0.0 {
+                return Geometry::GeometryCollection(Vec::new());
+            }
+            let p = to_m(*c);
+            let ring = circle_contour(p, r, segs)
+                .into_iter()
+                .map(to_ll)
+                .collect::<Vec<_>>();
+            shapes_to_geometry(vec![vec![ring]])
+        }
+        Geometry::MultiPoint(pts) => {
+            if distance_meters < 0.0 || pts.is_empty() {
+                return Geometry::GeometryCollection(Vec::new());
+            }
+            let circles: Vec<Vec<Vec<[f64; 2]>>> = pts
+                .iter()
+                .map(|&c| vec![circle_contour(to_m(c), r, segs)])
+                .collect();
+            let unioned = circles.overlay_as::<i64>(&empty, OverlayRule::Subject, FillRule::NonZero);
+            shapes_to_geometry(map_shapes(unioned, to_ll))
+        }
+        Geometry::LineString(pts) => {
+            if distance_meters < 0.0 || pts.is_empty() {
+                return Geometry::GeometryCollection(Vec::new());
+            }
+            let capsules = line_capsules(pts, r, segs, to_m);
+            if capsules.is_empty() {
+                return Geometry::GeometryCollection(Vec::new());
+            }
+            let unioned =
+                capsules.overlay_as::<i64>(&empty, OverlayRule::Subject, FillRule::NonZero);
+            shapes_to_geometry(map_shapes(unioned, to_ll))
+        }
+        Geometry::MultiLineString(lines) => {
+            if distance_meters < 0.0 || lines.is_empty() {
+                return Geometry::GeometryCollection(Vec::new());
+            }
+            let mut capsules = Vec::new();
+            for line in lines {
+                capsules.extend(line_capsules(line, r, segs, to_m));
+            }
+            if capsules.is_empty() {
+                return Geometry::GeometryCollection(Vec::new());
+            }
+            let unioned =
+                capsules.overlay_as::<i64>(&empty, OverlayRule::Subject, FillRule::NonZero);
+            shapes_to_geometry(map_shapes(unioned, to_ll))
+        }
+        Geometry::Polygon { .. } | Geometry::MultiPolygon(_) => {
+            let polys = extract_polygons(geom);
+            if polys.is_empty() {
+                return Geometry::GeometryCollection(Vec::new());
+            }
+            // Project polygons to meters and normalize winding (CCW exterior, CW holes)
+            let mut subj_shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::with_capacity(polys.len());
+            let mut capsules: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+            for poly in &polys {
+                let mut ext: Vec<[f64; 2]> = ring_to_open_contour(&poly.exterior)
+                    .into_iter()
+                    .map(to_m)
+                    .collect();
+                if ext.len() < 3 {
+                    continue;
+                }
+                if signed_area_2(&ext) < 0.0 {
+                    ext.reverse();
+                }
+                push_ring_capsules(&ext, r, segs, &mut capsules);
+                let mut contours = Vec::with_capacity(1 + poly.holes.len());
+                contours.push(ext);
+                for hole in &poly.holes {
+                    let mut h: Vec<[f64; 2]> =
+                        ring_to_open_contour(hole).into_iter().map(to_m).collect();
+                    if h.len() < 3 {
+                        continue;
+                    }
+                    if signed_area_2(&h) > 0.0 {
+                        h.reverse();
+                    }
+                    push_ring_capsules(&h, r, segs, &mut capsules);
+                    contours.push(h);
+                }
+                subj_shapes.push(contours);
+            }
+            if subj_shapes.is_empty() {
+                return Geometry::GeometryCollection(Vec::new());
+            }
+            // First union all boundary capsules into a single clean winding-+1 band.
+            let band = capsules.overlay_as::<i64>(&empty, OverlayRule::Subject, FillRule::NonZero);
+            let rule = if distance_meters > 0.0 {
+                OverlayRule::Union
+            } else {
+                OverlayRule::Difference
+            };
+            let result = subj_shapes.overlay_as::<i64>(&band, rule, FillRule::NonZero);
+            shapes_to_geometry(map_shapes(result, to_ll))
+        }
+        Geometry::GeometryCollection(geoms) => {
+            let mut acc: Option<Geometry> = None;
+            for g in geoms {
+                let buf = buffer_metric(g, distance_meters, segs, to_m, to_ll);
+                if matches!(buf, Geometry::GeometryCollection(ref v) if v.is_empty()) {
+                    continue;
+                }
+                acc = Some(match acc {
+                    None => buf,
+                    Some(prev) => boolean_op(&prev, &buf, BooleanOp::Union),
+                });
+            }
+            acc.unwrap_or_else(|| Geometry::GeometryCollection(Vec::new()))
+        }
+    }
+}
+
+fn map_shapes(
+    shapes: Vec<Vec<Vec<[f64; 2]>>>,
+    f: &dyn Fn(Coord) -> Coord,
+) -> Vec<Vec<Vec<[f64; 2]>>> {
+    shapes
+        .into_iter()
+        .map(|shape| {
+            shape
+                .into_iter()
+                .map(|contour| contour.into_iter().map(f).collect())
+                .collect()
+        })
+        .collect()
+}
+
+fn circle_contour(center: [f64; 2], radius: f64, segments: usize) -> Vec<[f64; 2]> {
+    let mut pts = Vec::with_capacity(segments);
+    for i in 0..segments {
+        let theta = 2.0 * std::f64::consts::PI * (i as f64) / (segments as f64);
+        pts.push([
+            center[0] + radius * theta.cos(),
+            center[1] + radius * theta.sin(),
+        ]);
+    }
+    pts
+}
+
+fn segment_capsule(a: [f64; 2], b: [f64; 2], radius: f64, segments: usize) -> Vec<[f64; 2]> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy);
+    if len < 1e-9 {
+        return circle_contour(a, radius, segments);
+    }
+    let half_steps = (segments / 2).max(4);
+    let base_angle = dy.atan2(dx);
+    // Start at right normal (-PI/2 from edge direction) at b, sweep CCW +PI to left normal (+PI/2)
+    let mut pts = Vec::with_capacity(2 * (half_steps + 1));
+    for i in 0..=half_steps {
+        let ang = base_angle - std::f64::consts::FRAC_PI_2
+            + std::f64::consts::PI * (i as f64) / (half_steps as f64);
+        pts.push([b[0] + radius * ang.cos(), b[1] + radius * ang.sin()]);
+    }
+    // At a, sweep CCW from left normal (+PI/2) to right normal (+3*PI/2)
+    for i in 0..=half_steps {
+        let ang = base_angle
+            + std::f64::consts::FRAC_PI_2
+            + std::f64::consts::PI * (i as f64) / (half_steps as f64);
+        pts.push([a[0] + radius * ang.cos(), a[1] + radius * ang.sin()]);
+    }
+    pts
+}
+
+fn line_capsules(
+    pts: &[Coord],
+    radius: f64,
+    segments: usize,
+    to_m: &dyn Fn(Coord) -> Coord,
+) -> Vec<Vec<Vec<[f64; 2]>>> {
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    if pts.len() == 1 {
+        return vec![vec![circle_contour(to_m(pts[0]), radius, segments)]];
+    }
+    let mpts: Vec<[f64; 2]> = pts.iter().copied().map(to_m).collect();
+    let mut out = Vec::with_capacity(mpts.len().saturating_sub(1));
+    for w in mpts.windows(2) {
+        out.push(vec![segment_capsule(w[0], w[1], radius, segments)]);
+    }
+    out
+}
+
+fn push_ring_capsules(
+    open_ring_m: &[[f64; 2]],
+    radius: f64,
+    segments: usize,
+    out: &mut Vec<Vec<Vec<[f64; 2]>>>,
+) {
+    let n = open_ring_m.len();
+    for i in 0..n {
+        let a = open_ring_m[i];
+        let b = open_ring_m[(i + 1) % n];
+        out.push(vec![segment_capsule(a, b, radius, segments)]);
+    }
 }
 
 fn ring_is_valid(ring: &[Coord]) -> bool {
@@ -393,5 +670,100 @@ mod tests {
             "repaired bowtie area={}",
             fixed.area().planar
         );
+    }
+
+    #[test]
+    fn is_valid_rejects_hole_outside_and_overlapping_holes_and_multipolygon() {
+        // Hole outside exterior
+        let bad_hole = Geometry::Polygon {
+            exterior: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+            holes: vec![vec![
+                [12.0, 2.0],
+                [14.0, 2.0],
+                [14.0, 4.0],
+                [12.0, 4.0],
+                [12.0, 2.0],
+            ]],
+        };
+        assert!(!is_valid(&bad_hole));
+
+        // Overlapping holes inside exterior
+        let overlap_holes = Geometry::Polygon {
+            exterior: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+            holes: vec![
+                vec![[2.0, 2.0], [6.0, 2.0], [6.0, 6.0], [2.0, 6.0], [2.0, 2.0]],
+                vec![[4.0, 4.0], [8.0, 4.0], [8.0, 8.0], [4.0, 8.0], [4.0, 4.0]],
+            ],
+        };
+        assert!(!is_valid(&overlap_holes));
+
+        // Overlapping MultiPolygon members
+        let overlap_mp = Geometry::MultiPolygon(vec![
+            PolygonData {
+                exterior: vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]],
+                holes: Vec::new(),
+            },
+            PolygonData {
+                exterior: vec![[1.0, 0.0], [3.0, 0.0], [3.0, 2.0], [1.0, 2.0], [1.0, 0.0]],
+                holes: Vec::new(),
+            },
+        ]);
+        assert!(!is_valid(&overlap_mp));
+    }
+
+    #[test]
+    fn buffer_corridor_negative_and_hole_preservation() {
+        // L-shaped road (~1 km each leg) near Austin, TX; 50m buffer must NOT fill the inner corner
+        let road = Geometry::LineString(vec![
+            [-97.750, 30.260],
+            [-97.740, 30.260],
+            [-97.740, 30.270],
+        ]);
+        let corridor = road.buffer(50.0, 24).expect("corridor buffer");
+        assert!(is_valid(&corridor));
+        // Point on the road is inside
+        assert!(corridor.contains(&Geometry::Point([-97.745, 30.260])));
+        // Point in the concave interior (~500m away from both legs) must be OUTSIDE (not convex hull)
+        assert!(!corridor.contains(&Geometry::Point([-97.746, 30.266])));
+
+        // Square ~1km x 1km with ~400m x 400m hole; +50m buffer must preserve (shrunk) hole
+        let donut = Geometry::Polygon {
+            exterior: vec![
+                [-97.750, 30.260],
+                [-97.740, 30.260],
+                [-97.740, 30.270],
+                [-97.750, 30.270],
+                [-97.750, 30.260],
+            ],
+            holes: vec![vec![
+                [-97.747, 30.263],
+                [-97.747, 30.267],
+                [-97.743, 30.267],
+                [-97.743, 30.263],
+                [-97.747, 30.263],
+            ]],
+        };
+        let expanded = donut.buffer(50.0, 24).expect("positive buffer");
+        assert!(is_valid(&expanded));
+        // Center of hole should still be outside the buffered donut
+        assert!(!expanded.contains(&Geometry::Point([-97.745, 30.265])));
+        // Expanded area > original area
+        assert!(expanded.area().sq_meters > donut.area().sq_meters);
+
+        // Negative buffer (erosion) on solid square shrinks area cleanly
+        let solid = Geometry::Polygon {
+            exterior: vec![
+                [-97.750, 30.260],
+                [-97.740, 30.260],
+                [-97.740, 30.270],
+                [-97.750, 30.270],
+                [-97.750, 30.260],
+            ],
+            holes: Vec::new(),
+        };
+        let eroded = solid.buffer(-100.0, 24).expect("negative buffer");
+        assert!(is_valid(&eroded));
+        assert!(eroded.area().sq_meters < solid.area().sq_meters * 0.75);
+        assert!(eroded.area().sq_meters > solid.area().sq_meters * 0.50);
     }
 }

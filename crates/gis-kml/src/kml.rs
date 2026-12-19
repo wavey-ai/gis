@@ -20,12 +20,25 @@ pub struct KmlStats {
 
 const MAX_KML_BYTES: u64 = 64 * 1024 * 1024;
 
-/// A minimal ElementTree node: local tag name, leading text, children.
+/// A minimal ElementTree node: local tag name, attributes, leading text, children.
 #[derive(Debug, Default)]
 pub struct XmlElement {
     pub local: String,
+    pub attrs: HashMap<String, String>,
     pub text: Option<String>,
     pub children: Vec<XmlElement>,
+}
+
+/// Extracted `GroundOverlay` image overlay metadata & `LatLonBox` bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroundOverlay {
+    pub name: String,
+    pub href: Option<String>,
+    pub north: f64,
+    pub south: f64,
+    pub east: f64,
+    pub west: f64,
+    pub rotation: f64,
 }
 
 impl XmlElement {
@@ -188,6 +201,7 @@ impl Builder<'_> {
                     }
                     let mut prefixes = Vec::new();
                     let mut attribute_prefixes = Vec::new();
+                    let mut attrs = HashMap::new();
                     for attribute in start.attributes().with_checks(true) {
                         let attribute = attribute.map_err(|error| {
                             use quick_xml::events::attributes::AttrError;
@@ -206,6 +220,14 @@ impl Builder<'_> {
                         {
                             attribute_prefixes.push(prefix.as_ref().to_vec());
                         }
+                        let local_attr =
+                            String::from_utf8_lossy(attribute.key.local_name().as_ref())
+                                .into_owned();
+                        let raw_val = String::from_utf8_lossy(attribute.value.as_ref());
+                        let val = quick_xml::escape::unescape(&raw_val)
+                            .map(|v| v.into_owned())
+                            .unwrap_or_else(|_| raw_val.into_owned());
+                        attrs.insert(local_attr, val);
                     }
                     let bound = |prefix: &[u8]| {
                         prefix == b"xml"
@@ -228,6 +250,7 @@ impl Builder<'_> {
                         element: XmlElement {
                             local: String::from_utf8_lossy(start.local_name().as_ref())
                                 .into_owned(),
+                            attrs,
                             ..XmlElement::default()
                         },
                         qname,
@@ -495,28 +518,185 @@ pub fn inventory(data: &[u8]) -> Result<(String, KmlStats)> {
 
 /// Parse KML or KMZ bytes directly into an RFC 7946 GeoJSON `FeatureCollection`
 /// containing all Placemarks (`Point`, `LineString`, `Polygon` with outer/inner rings,
-/// and `MultiGeometry`).
+/// and `MultiGeometry`), preserving folder hierarchy, `ExtendedData`/`SimpleData`,
+/// and resolved `<Style>` / `<StyleMap>` colors (`stroke`, `fill`, `marker-color`, opacities).
 pub fn to_geojson(data: &[u8]) -> Result<serde_json::Value> {
     let body = kml_bytes(data)?;
     let root = parse_tree(&xml::decode(&body)).map_err(KmlError::Safety)?;
+    let styles = collect_styles(&root);
     let mut features = Vec::new();
-    for element in root.iter() {
-        if element.local != "Placemark" {
+    let mut folders = Vec::new();
+    walk_placemarks(&root, &mut folders, &styles, &mut features);
+    Ok(serde_json::json!({
+        "type": "FeatureCollection",
+        "features": features,
+    }))
+}
+
+/// Extract all `GroundOverlay` elements with valid `LatLonBox` bounds from KML/KMZ bytes.
+pub fn ground_overlays(data: &[u8]) -> Result<Vec<GroundOverlay>> {
+    let body = kml_bytes(data)?;
+    let root = parse_tree(&xml::decode(&body)).map_err(KmlError::Safety)?;
+    let mut out = Vec::new();
+    for el in root.iter() {
+        if el.local != "GroundOverlay" {
             continue;
         }
-        let Some(geometry) = extract_placemark_geometry(element) else {
+        let Some(box_el) = el.children.iter().find(|c| c.local == "LatLonBox") else {
             continue;
         };
+        let num = |tag: &str| -> Option<f64> {
+            child_text(box_el, tag)?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+        };
+        let (Some(north), Some(south), Some(east), Some(west)) =
+            (num("north"), num("south"), num("east"), num("west"))
+        else {
+            continue;
+        };
+        let rotation = num("rotation").unwrap_or(0.0);
+        let href = el
+            .children
+            .iter()
+            .find(|c| c.local == "Icon")
+            .and_then(|icon| child_text(icon, "href"))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        out.push(GroundOverlay {
+            name: name_of(el),
+            href,
+            north,
+            south,
+            east,
+            west,
+            rotation,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default)]
+struct KmlStyle {
+    stroke: Option<String>,
+    stroke_opacity: Option<f64>,
+    stroke_width: Option<f64>,
+    fill: Option<String>,
+    fill_opacity: Option<f64>,
+    marker_color: Option<String>,
+}
+
+fn child_text<'a>(el: &'a XmlElement, tag: &str) -> Option<&'a str> {
+    el.children
+        .iter()
+        .find(|c| c.local == tag)
+        .and_then(|c| c.text.as_deref())
+}
+
+/// Convert KML `aabbggrr` hex color into `("#rrggbb", opacity_0_to_1)`.
+fn parse_kml_color(raw: &str) -> Option<(String, f64)> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let a = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let b = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let g = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    let r = u8::from_str_radix(&hex[6..8], 16).ok()?;
+    let opacity = ((f64::from(a) / 255.0) * 1000.0).round() / 1000.0;
+    Some((format!("#{r:02x}{g:02x}{b:02x}"), opacity))
+}
+
+fn parse_style_element(el: &XmlElement) -> KmlStyle {
+    let mut style = KmlStyle::default();
+    if let Some(line) = el.children.iter().find(|c| c.local == "LineStyle") {
+        if let Some((hex, op)) = child_text(line, "color").and_then(parse_kml_color) {
+            style.stroke = Some(hex);
+            style.stroke_opacity = Some(op);
+        }
+        if let Some(w) = child_text(line, "width")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            style.stroke_width = Some(w);
+        }
+    }
+    if let Some(poly) = el.children.iter().find(|c| c.local == "PolyStyle") {
+        let fill_enabled = child_text(poly, "fill").map(str::trim) != Some("0");
+        if let Some((hex, op)) = child_text(poly, "color").and_then(parse_kml_color) {
+            style.fill = Some(hex);
+            style.fill_opacity = Some(if fill_enabled { op } else { 0.0 });
+        } else if !fill_enabled {
+            style.fill_opacity = Some(0.0);
+        }
+    }
+    if let Some(icon) = el.children.iter().find(|c| c.local == "IconStyle")
+        && let Some((hex, _)) = child_text(icon, "color").and_then(parse_kml_color)
+    {
+        style.marker_color = Some(hex);
+    }
+    style
+}
+
+fn collect_styles(root: &XmlElement) -> HashMap<String, KmlStyle> {
+    let mut styles = HashMap::new();
+    let mut style_maps: Vec<(String, String)> = Vec::new();
+    for el in root.iter() {
+        if el.local == "Style"
+            && let Some(id) = el.attrs.get("id")
+        {
+            styles.insert(id.clone(), parse_style_element(el));
+        } else if el.local == "StyleMap"
+            && let Some(id) = el.attrs.get("id")
+        {
+            let mut normal_url = None;
+            for pair in el.children.iter().filter(|c| c.local == "Pair") {
+                let key = child_text(pair, "key").map(str::trim).unwrap_or("");
+                if key == "normal"
+                    && let Some(url) = child_text(pair, "styleUrl")
+                {
+                    normal_url = Some(url.trim().trim_start_matches('#').to_owned());
+                    break;
+                }
+            }
+            if let Some(target) = normal_url {
+                style_maps.push((id.clone(), target));
+            }
+        }
+    }
+    for (id, target) in style_maps {
+        if let Some(resolved) = styles.get(&target).cloned() {
+            styles.insert(id, resolved);
+        }
+    }
+    styles
+}
+
+fn walk_placemarks(
+    el: &XmlElement,
+    folders: &mut Vec<String>,
+    styles: &HashMap<String, KmlStyle>,
+    features: &mut Vec<serde_json::Value>,
+) {
+    let pushed_folder = if el.local == "Folder" {
+        let name = name_of(el);
+        folders.push(if name.is_empty() {
+            "(unnamed)".to_owned()
+        } else {
+            name
+        });
+        true
+    } else {
+        false
+    };
+
+    if el.local == "Placemark"
+        && let Some(geometry) = extract_placemark_geometry(el)
+    {
         let mut props = serde_json::Map::new();
-        let name = name_of(element);
+        let name = name_of(el);
         if !name.is_empty() {
             props.insert("name".into(), serde_json::Value::String(name));
         }
-        if let Some(desc) = element
-            .children
-            .iter()
-            .find(|c| c.local == "description")
-            .and_then(|c| c.text.as_deref())
+        if let Some(desc) = child_text(el, "description")
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -525,16 +705,95 @@ pub fn to_geojson(data: &[u8]) -> Result<serde_json::Value> {
                 serde_json::Value::String(desc.to_owned()),
             );
         }
+        if !folders.is_empty() {
+            props.insert(
+                "folder".into(),
+                serde_json::Value::String(folders.join("/")),
+            );
+        }
+        // ExtendedData (<Data name="..."><value>...</value></Data> & <SchemaData><SimpleData name="...">)
+        for ext in el.children.iter().filter(|c| c.local == "ExtendedData") {
+            for child in &ext.children {
+                if child.local == "Data"
+                    && let Some(key) = child.attrs.get("name").filter(|k| !k.is_empty())
+                    && let Some(val) = child_text(child, "value")
+                {
+                    props
+                        .entry(key.clone())
+                        .or_insert_with(|| serde_json::Value::String(val.trim().to_owned()));
+                } else if child.local == "SchemaData" {
+                    for sd in child.children.iter().filter(|c| c.local == "SimpleData") {
+                        if let Some(key) = sd.attrs.get("name").filter(|k| !k.is_empty())
+                            && let Some(val) = sd.text.as_deref()
+                        {
+                            props.entry(key.clone()).or_insert_with(|| {
+                                serde_json::Value::String(val.trim().to_owned())
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Style: shared <styleUrl> overridden by inline <Style>
+        let mut resolved = child_text(el, "styleUrl")
+            .map(|u| u.trim().trim_start_matches('#'))
+            .and_then(|id| styles.get(id))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(inline) = el.children.iter().find(|c| c.local == "Style") {
+            let s = parse_style_element(inline);
+            if s.stroke.is_some() {
+                resolved.stroke = s.stroke;
+            }
+            if s.stroke_opacity.is_some() {
+                resolved.stroke_opacity = s.stroke_opacity;
+            }
+            if s.stroke_width.is_some() {
+                resolved.stroke_width = s.stroke_width;
+            }
+            if s.fill.is_some() {
+                resolved.fill = s.fill;
+            }
+            if s.fill_opacity.is_some() {
+                resolved.fill_opacity = s.fill_opacity;
+            }
+            if s.marker_color.is_some() {
+                resolved.marker_color = s.marker_color;
+            }
+        }
+        if let Some(v) = resolved.stroke {
+            props.insert("stroke".into(), serde_json::Value::String(v));
+        }
+        if let Some(v) = resolved.stroke_opacity {
+            props.insert("stroke-opacity".into(), serde_json::json!(v));
+        }
+        if let Some(v) = resolved.stroke_width {
+            props.insert("stroke-width".into(), serde_json::json!(v));
+        }
+        if let Some(v) = resolved.fill {
+            props.insert("fill".into(), serde_json::Value::String(v));
+        }
+        if let Some(v) = resolved.fill_opacity {
+            props.insert("fill-opacity".into(), serde_json::json!(v));
+        }
+        if let Some(v) = resolved.marker_color {
+            props.insert("marker-color".into(), serde_json::Value::String(v));
+        }
+
         features.push(serde_json::json!({
             "type": "Feature",
             "properties": props,
             "geometry": geometry,
         }));
+    } else {
+        for child in &el.children {
+            walk_placemarks(child, folders, styles, features);
+        }
     }
-    Ok(serde_json::json!({
-        "type": "FeatureCollection",
-        "features": features,
-    }))
+
+    if pushed_folder {
+        folders.pop();
+    }
 }
 
 fn parse_kml_coords(text: &str) -> Vec<[f64; 2]> {
@@ -766,5 +1025,104 @@ mod expat_tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn to_geojson_extracts_extended_data_folders_styles_and_ground_overlays() {
+        let kml = br##"<?xml version="1.0" encoding="UTF-8"?>
+        <kml xmlns="http://www.opengis.net/kml/2.2">
+          <Document>
+            <Style id="parcelStyle">
+              <LineStyle><color>ff0000ff</color><width>2.5</width></LineStyle>
+              <PolyStyle><color>8000ff00</color><fill>1</fill></PolyStyle>
+              <IconStyle><color>ffff0000</color></IconStyle>
+            </Style>
+            <StyleMap id="parcelMap">
+              <Pair><key>normal</key><styleUrl>#parcelStyle</styleUrl></Pair>
+            </StyleMap>
+            <Folder>
+              <name>Parcels</name>
+              <Placemark>
+                <name>Lot 7</name>
+                <styleUrl>#parcelMap</styleUrl>
+                <ExtendedData>
+                  <Data name="apn"><value>123-456</value></Data>
+                  <SchemaData schemaUrl="#s">
+                    <SimpleData name="acres">4.25</SimpleData>
+                  </SchemaData>
+                </ExtendedData>
+                <Polygon>
+                  <outerBoundaryIs><LinearRing><coordinates>
+                    -97.75,30.26 -97.74,30.26 -97.74,30.27 -97.75,30.27 -97.75,30.26
+                  </coordinates></LinearRing></outerBoundaryIs>
+                </Polygon>
+              </Placemark>
+            </Folder>
+            <GroundOverlay>
+              <name>Site Aerial</name>
+              <Icon><href>files/aerial.jpg</href></Icon>
+              <LatLonBox>
+                <north>30.28</north><south>30.25</south>
+                <east>-97.73</east><west>-97.76</west><rotation>1.5</rotation>
+              </LatLonBox>
+            </GroundOverlay>
+          </Document>
+        </kml>"##;
+        let fc = super::to_geojson(kml).expect("to_geojson");
+        let f = &fc["features"][0];
+        let props = &f["properties"];
+        assert_eq!(props["folder"], "Parcels");
+        assert_eq!(props["apn"], "123-456");
+        assert_eq!(props["acres"], "4.25");
+        assert_eq!(props["stroke"], "#ff0000");
+        assert_eq!(props["stroke-opacity"], 1.0);
+        assert_eq!(props["stroke-width"], 2.5);
+        assert_eq!(props["fill"], "#00ff00");
+        assert_eq!(props["marker-color"], "#0000ff");
+
+        let overlays = super::ground_overlays(kml).expect("ground_overlays");
+        assert_eq!(overlays.len(), 1);
+        assert_eq!(overlays[0].name, "Site Aerial");
+        assert_eq!(overlays[0].href.as_deref(), Some("files/aerial.jpg"));
+        assert!((overlays[0].north - 30.28).abs() < 1e-9);
+        assert!((overlays[0].rotation - 1.5).abs() < 1e-9);
+
+        let (summary, stats) = super::inventory(kml).expect("inventory");
+        assert!(summary.contains("1 placemarks"));
+        assert_eq!(stats.placemarks, 1);
+        assert_eq!(stats.folders, 1);
+        assert_eq!(stats.ground_overlays, 1);
+        assert_eq!(stats.polygons, 1);
+    }
+
+    #[test]
+    fn kmz_zip_extraction_and_entity_bomb_guard() {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("other.kml", opts).unwrap();
+            zw.write_all(b"<kml><Document/></kml>").unwrap();
+            zw.start_file("doc.kml", opts).unwrap();
+            zw.write_all(
+                br#"<kml><Document><Placemark><name>FromDoc</name><Point><coordinates>-97.7,30.2</coordinates></Point></Placemark></Document></kml>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let fc = super::to_geojson(buf.get_ref()).expect("kmz parse");
+        assert_eq!(fc["features"][0]["properties"]["name"], "FromDoc");
+
+        // Billion-laughs style entity amplification should fail cleanly
+        let bomb = r#"<!DOCTYPE a [
+          <!ENTITY a "01234567890123456789012345678901234567890123456789">
+          <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+          <!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">
+          <!ENTITY d "&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;">
+          <!ENTITY e "&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;">
+        ]><a>&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;</a>"#;
+        let err = parse_tree(bomb).unwrap_err();
+        assert!(err.contains("amplification"), "unexpected error: {err}");
     }
 }
